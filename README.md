@@ -174,8 +174,9 @@ Fully responsive design works on:
 
 **Alarm not triggering at 5:00 AM?**
 - Make sure you clicked "ACTIVATE ALARM"
-- Keep the browser tab open
-- Don't put computer to sleep
+- Keep the browser tab open (the near-silent loop and screen lock keep it awake while armed)
+- Don't put the computer to sleep or close the laptop lid: no web page can ring while the device is asleep
+- Check the device volume before you sleep: the page can't change it
 
 **Wrong time displayed?**
 - Check your system clock

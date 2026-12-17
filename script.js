@@ -16,11 +16,25 @@ class SubuhInjection {
             'alarm3.mp3'
         ];
         this.currentSoundIndex = -1; // tracks which sound is playing
+        this.soundBlobs = {};        // sounds downloaded in advance, so ringing needs no internet
+
+        this.nextAlarmAt = null;     // timestamp of the next ring (phase 1, or phase 2 after a snooze)
+        this.snoozed = false;        // true while waiting for phase 2
+        this.ringing = false;        // true from trigger until the user stops it
+        this.quietSrc = null;        // near-silent loop played while armed
+        this.lastPosition = 0;       // playback position at the last watchdog check
+        this.lastProgressAt = 0;     // last time the sound was seen actually moving
+        this.lastSwitchAt = 0;
+        this.audioContext = null;
+        this.siren = null;           // backup siren, used if the sound files fail
+        this.wakeLock = null;
+
         this.num1 = 0;
         this.num2 = 0;
         this.correctAnswer = 0;
 
         this.initializeElements();
+        this.loadSavedTime();
         this.attachEventListeners();
         this.startClock();
         this.checkAlarm();
@@ -69,54 +83,92 @@ class SubuhInjection {
             }
         });
 
-        // Update display when time inputs change
-        this.hoursInput.addEventListener('input', () => this.validateTimeInput());
-        this.minutesInput.addEventListener('input', () => this.validateTimeInput());
-    }
+        // Apply the time once the user finishes typing (not on every key, which
+        // would fight with the typing). Works even if SET is never clicked.
+        [this.hoursInput, this.minutesInput].forEach(input => {
+            input.addEventListener('focus', () => input.select());
+            input.addEventListener('change', () => this.applyTimeInputs());
+        });
 
-    validateTimeInput() {
-        // Validate hours (0-23)
-        let hours = parseInt(this.hoursInput.value);
-        if (isNaN(hours) || hours < 0) {
-            this.hoursInput.value = 0;
-        } else if (hours > 23) {
-            this.hoursInput.value = 23;
+        // Anything that pauses the sound without the user stopping the alarm
+        // (headset unplugged, phone call, media key) gets overridden.
+        this.alarmSound.addEventListener('pause', () => this.keepPlaying());
+        this.alarmSound.addEventListener('error', () => {
+            if (this.ringing) this.startSiren();
+        });
+        ['click', 'keydown', 'touchend'].forEach(type =>
+            document.addEventListener(type, () => this.keepPlaying()));
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                this.keepPlaying();
+                this.requestWakeLock();
+            }
+        });
+
+        if ('mediaSession' in navigator) {
+            ['play', 'pause', 'stop'].forEach(action => {
+                try {
+                    navigator.mediaSession.setActionHandler(action, () => this.keepPlaying());
+                } catch (e) { /* action not supported */ }
+            });
         }
 
-        // Validate minutes (0-59)
-        let minutes = parseInt(this.minutesInput.value);
-        if (isNaN(minutes) || minutes < 0) {
-            this.minutesInput.value = 0;
-        } else if (minutes > 59) {
-            this.minutesInput.value = 59;
+        // Closing or refreshing the page kills the alarm, so ask first
+        window.addEventListener('beforeunload', (e) => {
+            if (this.alarmActive) {
+                e.preventDefault();
+                e.returnValue = '';
+            }
+        });
+    }
+
+    loadSavedTime() {
+        try {
+            const saved = JSON.parse(localStorage.getItem('alarmTime'));
+            if (saved && Number.isInteger(saved.hours) && saved.hours >= 0 && saved.hours <= 23 &&
+                Number.isInteger(saved.minutes) && saved.minutes >= 0 && saved.minutes <= 59) {
+                this.alarmTime = { hours: saved.hours, minutes: saved.minutes };
+            }
+        } catch (e) { /* nothing usable saved, keep the default */ }
+        this.showTimeInInputs();
+    }
+
+    showTimeInInputs() {
+        this.hoursInput.value = this.padZero(this.alarmTime.hours);
+        this.minutesInput.value = this.padZero(this.alarmTime.minutes);
+    }
+
+    // Reads the boxes, saves the time and moves the alarm if it is armed.
+    // An empty box keeps its previous value.
+    applyTimeInputs() {
+        const read = (input, max, previous) => {
+            const value = parseInt(input.value, 10);
+            return isNaN(value) ? previous : Math.min(Math.max(value, 0), max);
+        };
+        this.alarmTime = {
+            hours: read(this.hoursInput, 23, this.alarmTime.hours),
+            minutes: read(this.minutesInput, 59, this.alarmTime.minutes)
+        };
+        this.showTimeInInputs();
+        this.updateAlarmTimeDisplay();
+        try {
+            localStorage.setItem('alarmTime', JSON.stringify(this.alarmTime));
+        } catch (e) { /* storage blocked, time still applies to this visit */ }
+
+        if (this.alarmActive && !this.ringing && !this.snoozed) {
+            this.nextAlarmAt = this.getNextAlarmTime();
         }
     }
 
     setAlarmTime() {
-        const hours = parseInt(this.hoursInput.value);
-        const minutes = parseInt(this.minutesInput.value);
-
-        // Validate inputs
-        if (isNaN(hours) || isNaN(minutes) || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
-            this.showNotification('❌ Invalid time! Please enter valid hours (0-23) and minutes (0-59)');
+        this.applyTimeInputs();
+        const { hours, minutes } = this.alarmTime;
+        const timeString = this.formatTime(hours, minutes);
+        if (this.ringing || this.snoozed) {
+            this.showNotification(`⚠️ Current alarm still running. ${timeString} applies to the next activation.`);
             return;
         }
-
-        // Update alarm time
-        this.alarmTime.hours = hours;
-        this.alarmTime.minutes = minutes;
-
-        // Update display
-        this.updateAlarmTimeDisplay();
-
-        // Show confirmation
-        const timeString = this.formatTime(hours, minutes);
         this.showNotification(`⏰ Alarm time set to ${timeString}`);
-
-        // If alarm is already active, inform user
-        if (this.alarmActive) {
-            this.showNotification('⚠️ Alarm is active! New time will apply to next activation.');
-        }
     }
 
     updateAlarmTimeDisplay() {
@@ -151,27 +203,39 @@ class SubuhInjection {
         return num.toString().padStart(2, '0');
     }
 
+    // Next time the clock hits the alarm time (today or tomorrow)
+    getNextAlarmTime() {
+        const next = new Date();
+        next.setHours(this.alarmTime.hours, this.alarmTime.minutes, 0, 0);
+        if (next.getTime() <= Date.now()) {
+            next.setDate(next.getDate() + 1);
+        }
+        return next.getTime();
+    }
+
     checkAlarm() {
         setInterval(() => {
             if (!this.alarmActive) return;
 
-            const now = new Date();
-            const currentHours = now.getHours();
-            const currentMinutes = now.getMinutes();
-            const currentSeconds = now.getSeconds();
-
-            // Check if it's time for the alarm
-            if (currentHours === this.alarmTime.hours &&
-                currentMinutes === this.alarmTime.minutes &&
-                currentSeconds === 0 &&
-                this.alarmPhase === 0) {
-                this.triggerAlarm(1);
+            // ">=" and not an exact second: browsers delay timers in background
+            // tabs, so a late check must still ring.
+            if (!this.ringing && this.nextAlarmAt !== null && Date.now() >= this.nextAlarmAt) {
+                this.triggerAlarm(this.snoozed ? 2 : 1);
             }
+
+            this.keepPlaying();
+            if (this.ringing) this.checkSoundProgress();
         }, 1000);
     }
 
     activateAlarm() {
+        this.applyTimeInputs();
+        if (this.alarmActive) return; // already armed, don't disturb a pending snooze
+
         this.alarmActive = true;
+        this.nextAlarmAt = this.getNextAlarmTime();
+        this.prepareAudio();
+        this.requestWakeLock();
         this.statusDot.classList.add('active');
         this.statusText.textContent = 'ARMED';
         this.activateBtn.textContent = '🔥 ALARM ARMED';
@@ -189,6 +253,8 @@ class SubuhInjection {
 
     triggerAlarm(phase) {
         this.alarmPhase = phase;
+        this.nextAlarmAt = null;
+        this.snoozed = false;
 
         if (phase === 1) {
             // First alarm - can be snoozed
@@ -204,8 +270,7 @@ class SubuhInjection {
             this.attemptCount.textContent = this.attempts;
             this.answerInput.value = '';
             this.errorMessage.textContent = '';
-            // Generate question after interface is shown
-            setTimeout(() => this.generateRandomQuestion(), 100);
+            this.generateRandomQuestion();
         }
     }
 
@@ -217,12 +282,9 @@ class SubuhInjection {
             this.showMainInterface();
             this.showNotification('Snoozed for 1 minute...');
 
-            // Schedule second alarm after 1 minute
-            setTimeout(() => {
-                if (this.alarmActive) {
-                    this.triggerAlarm(2);
-                }
-            }, 60000); // 60000ms = 1 minute
+            // Second alarm after 1 minute
+            this.snoozed = true;
+            this.nextAlarmAt = Date.now() + 60000;
         }
     }
 
@@ -245,8 +307,9 @@ class SubuhInjection {
 
         if (userAnswer === this.correctAnswer) {
             // Correct answer!
-            this.stopAlarm();
             this.alarmActive = false;
+            this.stopAlarm();
+            this.releaseWakeLock();
             this.alarmPhase = 0;
             this.showMainInterface();
             this.resetAlarmButton();
@@ -266,7 +329,70 @@ class SubuhInjection {
         }
     }
 
+    // Runs on the ACTIVATE click, while the browser allows us to start audio
+    prepareAudio() {
+        // A near-silent loop keeps the tab awake overnight and keeps the audio
+        // element unlocked, so the alarm is not blocked as autoplay later.
+        if (!this.quietSrc) this.quietSrc = this.createQuietLoop();
+        this.alarmSound.src = this.quietSrc;
+        this.keepPlaying();
+
+        try {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!this.audioContext) this.audioContext = new AudioContextClass();
+            this.audioContext.resume().catch(() => {});
+        } catch (e) {
+            console.error('Backup siren unavailable:', e);
+        }
+
+        // Not possible when opened as a local file, where it isn't needed either
+        if (location.protocol.startsWith('http')) {
+            this.alarmSounds.forEach(name => {
+                if (this.soundBlobs[name]) return;
+                fetch(name)
+                    .then(response => {
+                        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                        return response.blob();
+                    })
+                    .then(blob => { this.soundBlobs[name] = URL.createObjectURL(blob); })
+                    .catch(e => console.error('Could not preload', name, e));
+            });
+        }
+    }
+
+    // 10 seconds of a 30 Hz tone at about -60 dB, as a WAV file
+    createQuietLoop() {
+        const rate = 8000;
+        const samples = rate * 10;
+        const view = new DataView(new ArrayBuffer(44 + samples * 2));
+        const text = (offset, value) => {
+            for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
+        };
+        text(0, 'RIFF');
+        view.setUint32(4, 36 + samples * 2, true);
+        text(8, 'WAVEfmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, rate, true);
+        view.setUint32(28, rate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        text(36, 'data');
+        view.setUint32(40, samples * 2, true);
+        for (let i = 0; i < samples; i++) {
+            view.setInt16(44 + i * 2, Math.round(33 * Math.sin(2 * Math.PI * 30 * i / rate)), true);
+        }
+        return URL.createObjectURL(new Blob([view.buffer], { type: 'audio/wav' }));
+    }
+
     playAlarm() {
+        this.ringing = true;
+        this.lastProgressAt = Date.now();
+        this.playRandomSound();
+    }
+
+    playRandomSound() {
         // Pick a random alarm sound — different every time!
         let newIndex;
         do {
@@ -275,22 +401,107 @@ class SubuhInjection {
         this.currentSoundIndex = newIndex;
 
         const chosenSound = this.alarmSounds[this.currentSoundIndex];
-        this.alarmSound.src = chosenSound;
-        this.alarmSound.currentTime = 0;
-        this.alarmSound.load();
-
-        this.alarmSound.play().catch(error => {
-            console.error('Error playing alarm:', error);
-            // Fallback: try to play again after user interaction
-            document.addEventListener('click', () => {
-                this.alarmSound.play().catch(e => console.error('Retry failed:', e));
-            }, { once: true });
-        });
+        this.alarmSound.src = this.soundBlobs[chosenSound] || chosenSound;
+        this.lastPosition = 0;
+        this.lastSwitchAt = Date.now();
+        this.keepPlaying();
     }
 
+    // Safe to call any time: while armed, makes sure the sound is playing
+    keepPlaying() {
+        if (!this.alarmActive) return;
+
+        this.alarmSound.loop = true;
+        this.alarmSound.muted = false;
+        this.alarmSound.volume = 1;
+        if (this.alarmSound.paused) {
+            this.alarmSound.play().catch(error => {
+                if (error.name !== 'AbortError') console.error('Error playing sound, will retry:', error);
+            });
+        }
+        if (this.audioContext && this.audioContext.state !== 'running') {
+            this.audioContext.resume().catch(() => {});
+        }
+    }
+
+    // "Playing" isn't proof of sound, so check that the position really moves
+    checkSoundProgress() {
+        const now = Date.now();
+        const position = this.alarmSound.currentTime;
+
+        if (position !== this.lastPosition && !this.alarmSound.paused) {
+            this.lastPosition = position;
+            this.lastProgressAt = now;
+            this.stopSiren();
+            return;
+        }
+        if (now - this.lastProgressAt >= 3000) {
+            this.startSiren();
+            // Give each file time to load before trying another one
+            if (now - this.lastSwitchAt >= 8000) this.playRandomSound();
+        }
+    }
+
+    startSiren() {
+        if (this.siren || !this.audioContext) return;
+
+        const ctx = this.audioContext;
+        const tone = ctx.createOscillator();
+        const sweep = ctx.createOscillator();
+        const sweepDepth = ctx.createGain();
+        const volume = ctx.createGain();
+        tone.type = 'square';
+        tone.frequency.value = 900;
+        sweep.frequency.value = 2;
+        sweepDepth.gain.value = 400;
+        volume.gain.value = 0.5;
+        sweep.connect(sweepDepth).connect(tone.frequency);
+        tone.connect(volume).connect(ctx.destination);
+        tone.start();
+        sweep.start();
+        this.siren = { tone, sweep, volume };
+    }
+
+    stopSiren() {
+        if (!this.siren) return;
+        this.siren.tone.stop();
+        this.siren.sweep.stop();
+        this.siren.volume.disconnect();
+        this.siren = null;
+    }
+
+    // Only called when the user stops the alarm
     stopAlarm() {
-        this.alarmSound.pause();
-        this.alarmSound.currentTime = 0;
+        this.ringing = false;
+        this.stopSiren();
+        if (this.alarmActive) {
+            // Snoozed: go back to the near-silent loop until phase 2
+            this.alarmSound.src = this.quietSrc;
+            this.keepPlaying();
+        } else {
+            this.alarmSound.pause();
+        }
+    }
+
+    // Keeps the screen on while armed, where the browser supports it
+    async requestWakeLock() {
+        if (!this.alarmActive || !('wakeLock' in navigator)) return;
+        if (this.wakeLock && !this.wakeLock.released) return;
+        try {
+            const lock = await navigator.wakeLock.request('screen');
+            if (this.alarmActive) {
+                this.wakeLock = lock;
+            } else {
+                lock.release();
+            }
+        } catch (e) {
+            console.error('Could not keep the screen on:', e);
+        }
+    }
+
+    releaseWakeLock() {
+        if (this.wakeLock) this.wakeLock.release().catch(() => {});
+        this.wakeLock = null;
     }
 
     showMainInterface() {
