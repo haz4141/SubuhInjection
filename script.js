@@ -21,7 +21,6 @@ class SubuhInjection {
         this.nextAlarmAt = null;     // timestamp of the next ring (phase 1, or phase 2 after a snooze)
         this.snoozed = false;        // true while waiting for phase 2
         this.ringing = false;        // true from trigger until the user stops it
-        this.quietSrc = null;        // near-silent loop played while armed
         this.lastPosition = 0;       // playback position at the last watchdog check
         this.lastProgressAt = 0;     // last time the sound was seen actually moving
         this.lastSwitchAt = 0;
@@ -213,8 +212,22 @@ class SubuhInjection {
         return next.getTime();
     }
 
+    // Browsers slow page timers down to once a minute in background tabs.
+    // Timers in a worker are not slowed down, so use one to tick every second.
+    everySecond(callback) {
+        try {
+            const code = 'setInterval(() => postMessage(0), 1000)';
+            this.ticker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+            this.ticker.onmessage = callback;
+        } catch (e) {
+            console.error('Worker timer unavailable:', e);
+        }
+        // Backup in case the worker fails; extra ticks are harmless
+        setInterval(callback, 1000);
+    }
+
     checkAlarm() {
-        setInterval(() => {
+        this.everySecond(() => {
             if (!this.alarmActive) return;
 
             // ">=" and not an exact second: browsers delay timers in background
@@ -225,7 +238,7 @@ class SubuhInjection {
 
             this.keepPlaying();
             if (this.ringing) this.checkSoundProgress();
-        }, 1000);
+        });
     }
 
     activateAlarm() {
@@ -234,7 +247,7 @@ class SubuhInjection {
 
         this.alarmActive = true;
         this.nextAlarmAt = this.getNextAlarmTime();
-        this.prepareAudio();
+        this.preloadSounds();
         this.requestWakeLock();
         this.statusDot.classList.add('active');
         this.statusText.textContent = 'ARMED';
@@ -329,22 +342,9 @@ class SubuhInjection {
         }
     }
 
-    // Runs on the ACTIVATE click, while the browser allows us to start audio
-    prepareAudio() {
-        // A near-silent loop keeps the tab awake overnight and keeps the audio
-        // element unlocked, so the alarm is not blocked as autoplay later.
-        if (!this.quietSrc) this.quietSrc = this.createQuietLoop();
-        this.alarmSound.src = this.quietSrc;
-        this.keepPlaying();
-
-        try {
-            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            if (!this.audioContext) this.audioContext = new AudioContextClass();
-            this.audioContext.resume().catch(() => {});
-        } catch (e) {
-            console.error('Backup siren unavailable:', e);
-        }
-
+    // Downloads the sounds without playing anything. No audio may be output while
+    // waiting: even a near-silent signal makes a damaged speaker buzz.
+    preloadSounds() {
         // Not possible when opened as a local file, where it isn't needed either
         if (location.protocol.startsWith('http')) {
             this.alarmSounds.forEach(name => {
@@ -358,32 +358,6 @@ class SubuhInjection {
                     .catch(e => console.error('Could not preload', name, e));
             });
         }
-    }
-
-    // 10 seconds of a 30 Hz tone at about -60 dB, as a WAV file
-    createQuietLoop() {
-        const rate = 8000;
-        const samples = rate * 10;
-        const view = new DataView(new ArrayBuffer(44 + samples * 2));
-        const text = (offset, value) => {
-            for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
-        };
-        text(0, 'RIFF');
-        view.setUint32(4, 36 + samples * 2, true);
-        text(8, 'WAVEfmt ');
-        view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true);
-        view.setUint16(22, 1, true);
-        view.setUint32(24, rate, true);
-        view.setUint32(28, rate * 2, true);
-        view.setUint16(32, 2, true);
-        view.setUint16(34, 16, true);
-        text(36, 'data');
-        view.setUint32(40, samples * 2, true);
-        for (let i = 0; i < samples; i++) {
-            view.setInt16(44 + i * 2, Math.round(33 * Math.sin(2 * Math.PI * 30 * i / rate)), true);
-        }
-        return URL.createObjectURL(new Blob([view.buffer], { type: 'audio/wav' }));
     }
 
     playAlarm() {
@@ -407,9 +381,9 @@ class SubuhInjection {
         this.keepPlaying();
     }
 
-    // Safe to call any time: while armed, makes sure the sound is playing
+    // Safe to call any time: only does something while the alarm is ringing
     keepPlaying() {
-        if (!this.alarmActive) return;
+        if (!this.ringing) return;
 
         this.alarmSound.loop = true;
         this.alarmSound.muted = false;
@@ -443,7 +417,17 @@ class SubuhInjection {
     }
 
     startSiren() {
-        if (this.siren || !this.audioContext) return;
+        if (this.siren) return;
+
+        // Created only when needed, because an open context keeps the speaker on
+        try {
+            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!this.audioContext) this.audioContext = new AudioContextClass();
+            this.audioContext.resume().catch(() => {});
+        } catch (e) {
+            console.error('Backup siren unavailable:', e);
+            return;
+        }
 
         const ctx = this.audioContext;
         const tone = ctx.createOscillator();
@@ -468,19 +452,15 @@ class SubuhInjection {
         this.siren.sweep.stop();
         this.siren.volume.disconnect();
         this.siren = null;
+        this.audioContext.close().catch(() => {});
+        this.audioContext = null;
     }
 
     // Only called when the user stops the alarm
     stopAlarm() {
         this.ringing = false;
         this.stopSiren();
-        if (this.alarmActive) {
-            // Snoozed: go back to the near-silent loop until phase 2
-            this.alarmSound.src = this.quietSrc;
-            this.keepPlaying();
-        } else {
-            this.alarmSound.pause();
-        }
+        this.alarmSound.pause();
     }
 
     // Keeps the screen on while armed, where the browser supports it
