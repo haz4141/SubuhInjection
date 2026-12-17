@@ -1,6 +1,9 @@
 // SubuhInjection - Extreme Wake-Up System
 // Developed by HazTech Digital 2026
 
+// Shown at the bottom of the page. Set here so it proves which script is running.
+const APP_VERSION = '1.3';
+
 class SubuhInjection {
     constructor() {
         this.alarmTime = { hours: 5, minutes: 0 }; // Default 5:00 AM
@@ -33,6 +36,7 @@ class SubuhInjection {
         this.correctAnswer = 0;
 
         this.initializeElements();
+        document.getElementById('appVersion').textContent = `Version ${APP_VERSION}`;
         this.loadSavedTime();
         this.attachEventListeners();
         this.startClock();
